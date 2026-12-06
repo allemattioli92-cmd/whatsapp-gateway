@@ -367,6 +367,12 @@ export class Session {
       { upload: sock.waUploadToServer, jid: to, logger }
     );
 
+    return this.sendMedia(to, 'image', message);
+  }
+
+  /** Sends a ready-made message as a channel "media" stanza of the given mediatype. */
+  async sendMedia(to, mediatype, message) {
+    const sock = this.requireAuth();
     const id = generateMessageIDV2(sock.user?.id);
     const ack = this.awaitAck(sock, id);
     ack.catch(() => {});
@@ -374,7 +380,7 @@ export class Session {
     await sock.sendNode({
       tag: 'message',
       attrs: { to, id, type: 'media' },
-      content: [{ tag: 'plaintext', attrs: { mediatype: 'image' }, content: encodeNewsletterMessage(message) }],
+      content: [{ tag: 'plaintext', attrs: { mediatype }, content: encodeNewsletterMessage(message) }],
     });
 
     return this.result(to, id, await ack);
@@ -420,6 +426,22 @@ export class Session {
       }
     }
 
-    return this.send(to, { text, linkPreview });
+    // Like photos, a link card is a "media" stanza (mediatype "url") in a
+    // channel. Baileys' own sendMessage() sends it as plain text, and the
+    // card then never shows.
+    const message = await generateWAMessageContent({ text, linkPreview }, { jid: to, logger });
+
+    try {
+      return await this.sendMedia(to, 'url', message);
+    } catch (error) {
+      if (!(error instanceof GatewayError) || error.status !== 502) {
+        throw error;
+      }
+
+      // Rejected means not published, so the text can safely go out without its card.
+      logger.warn({ error: error.message }, 'link card rejected, sending the post as plain text');
+
+      return this.send(to, { text, linkPreview });
+    }
   }
 }
