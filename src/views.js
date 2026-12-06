@@ -283,6 +283,7 @@ const STATUS = {
   AUTH: ['ok', 'Linked'],
   QR: ['wait', 'Waiting for QR scan'],
   INIT: ['off', 'Starting'],
+  FAILED: ['wait', 'Could not connect'],
 };
 
 const statusBadge = (status) => {
@@ -464,7 +465,10 @@ export function phonePage(ctx) {
             <p class="sub" style="margin-top:12px">The code refreshes by itself. The number must be owner or admin of the channels it will post to.</p>
           </div>
         </div>`
-      : '<p class="sub">Starting… the QR code appears in a few seconds.</p>';
+      : phone.status === 'FAILED'
+        ? `<p class="alert error" role="alert" style="margin-bottom:14px">${esc(phone.error || 'WhatsApp did not accept the connection.')}</p>
+          ${action(`${base}/retry`, csrf, 'Try again', { cls: 'primary' })}`
+        : '<p class="sub">Starting… the QR code appears in a few seconds.</p>';
 
   const channels = !linked
     ? ''

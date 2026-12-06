@@ -5,6 +5,7 @@ import makeWASocket, {
   DisconnectReason,
   S_WHATSAPP_NET,
   encodeNewsletterMessage,
+  fetchLatestWaWebVersion,
   generateMessageIDV2,
   generateWAMessageContent,
   getBinaryNodeChild,
@@ -23,6 +24,35 @@ const logger = pino({ level: process.env.LOG_LEVEL || 'warn' });
 const SUBSCRIBED_QUERY_ID = '6388546374527196';
 const CHANNELS_TTL_MS = 3 * 60 * 1000;
 
+// WhatsApp closes the connection with 405, before any QR code, when the client
+// announces an outdated WhatsApp Web version. The current version is read from
+// web.whatsapp.com instead of trusting the one built into Baileys.
+const REFUSED = 405;
+const VERSION_TTL_MS = 6 * 60 * 60 * 1000;
+// A phone waiting for its first QR code gives up after this many refusals in a row.
+const MAX_REFUSED = 3;
+
+let webVersion = null; // { version, at }
+
+/** The current WhatsApp Web version, or undefined to use the one built into Baileys. */
+async function currentVersion(force = false) {
+  if (!force && webVersion && Date.now() - webVersion.at < VERSION_TTL_MS) {
+    return webVersion.version;
+  }
+
+  try {
+    const result = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(5000) });
+
+    if (result?.isLatest && Array.isArray(result.version)) {
+      webVersion = { version: result.version, at: Date.now() };
+    }
+  } catch (error) {
+    logger.warn({ error: error.message }, 'could not read the current WhatsApp Web version');
+  }
+
+  return webVersion?.version;
+}
+
 export class GatewayError extends Error {
   constructor(status, message) {
     super(message);
@@ -39,7 +69,9 @@ export class Session {
     this.name = name;
     this.authDir = path.join(DATA_DIR, 'sessions', name);
     this.knownFile = path.join(DATA_DIR, `channels-${name}.json`);
-    this.status = 'INIT'; // INIT | QR | AUTH
+    this.status = 'INIT'; // INIT | QR | AUTH | FAILED
+    this.error = null;
+    this.refused = 0;
     this.qr = null;
     this.sock = null;
     this.stopped = false;
@@ -51,13 +83,33 @@ export class Session {
     return this.sock?.user?.id ? this.sock.user.id.split(/[:@]/)[0] : null;
   }
 
-  async start() {
+  /** True when a phone was linked and its login is still saved. */
+  get linkedOnDisk() {
+    try {
+      const file = path.join(this.authDir, 'creds.json');
+
+      return existsSync(file) && !!JSON.parse(readFileSync(file, 'utf8'))?.me?.id;
+    } catch {
+      return false;
+    }
+  }
+
+  /** `retry`: a reconnect by the session itself, which keeps counting refusals. */
+  async start({ retry = false } = {}) {
     this.stopped = false;
+    this.status = 'INIT';
+    this.error = null;
+
+    if (!retry) {
+      this.refused = 0;
+    }
 
     const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
+    const version = await currentVersion(this.refused > 0);
 
     const sock = makeWASocket({
       auth: state,
+      ...(version ? { version } : {}),
       logger,
       browser: Browsers.ubuntu('Chrome'),
       markOnlineOnConnect: false,
@@ -73,11 +125,14 @@ export class Session {
       if (qr) {
         this.qr = qr;
         this.status = 'QR';
+        this.refused = 0;
       }
 
       if (connection === 'open') {
         this.qr = null;
         this.status = 'AUTH';
+        this.error = null;
+        this.refused = 0;
         console.log(`[${this.name}] linked as +${this.phone}`);
       }
 
@@ -97,7 +152,37 @@ export class Session {
           rmSync(this.authDir, { recursive: true, force: true });
         }
 
-        setTimeout(() => this.start().catch((error) => console.error(`[${this.name}] restart failed`, error)), 3000);
+        const linked = this.linkedOnDisk;
+
+        if (code === REFUSED) {
+          this.refused++;
+          console.warn(`[${this.name}] WhatsApp refused the connection (${this.refused}x)`);
+
+          // Waiting for a first QR code: say so instead of showing "Starting"
+          // for ever. A linked phone keeps retrying, more slowly, so its posts
+          // resume once WhatsApp accepts it again.
+          if (this.refused >= MAX_REFUSED && !linked) {
+            rmSync(this.authDir, { recursive: true, force: true });
+            this.stopped = true;
+            this.status = 'FAILED';
+            this.error = 'WhatsApp did not accept the connection, so no QR code could be shown. Try again in a few minutes.';
+            return;
+          }
+        }
+
+        const delay = code === REFUSED && linked ? Math.min(3000 * 2 ** this.refused, 5 * 60_000) : 3000;
+
+        setTimeout(() => {
+          if (this.stopped) {
+            return;
+          }
+
+          this.start({ retry: true }).catch((error) => {
+            this.status = 'FAILED';
+            this.error = error.message;
+            console.error(`[${this.name}] restart failed`, error);
+          });
+        }, delay);
       }
     });
   }
