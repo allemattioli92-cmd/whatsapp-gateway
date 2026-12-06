@@ -156,6 +156,7 @@ export function adminRouter({ sessions, startSession }) {
       name,
       token,
       status: session?.status || 'INIT',
+      error: session?.error || null,
       phone: session?.phone || null,
       qr: withQr && session?.qr ? await QRCode.toDataURL(session.qr, { width: 280, margin: 1 }) : null,
       channels,
@@ -261,6 +262,21 @@ export function adminRouter({ sessions, startSession }) {
     await session.logout();
     session.start().catch((error) => console.error(`[${session.name}] failed to start`, error));
     flash(req, res, 'ok', 'The phone was unlinked. Scan the new QR code to link a phone again.', phoneUrl(session.name));
+  });
+
+  // After WhatsApp refused to show a QR code: start the phone over.
+  router.post('/phones/:name/retry', signedIn, (req, res) => {
+    const session = sessions.get(req.params.name);
+
+    if (!session) {
+      return flash(req, res, 'error', 'Phone not found.', '/phones');
+    }
+
+    if (session.status === 'FAILED') {
+      session.start().catch((error) => console.error(`[${session.name}] failed to start`, error));
+    }
+
+    res.redirect(phoneUrl(session.name));
   });
 
   router.post('/phones/:name/delete', signedIn, async (req, res) => {
