@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { adminRouter } from './admin.js';
 import { PORT, config, configWasCreated } from './config.js';
+import { once } from './idempotency.js';
 import { GatewayError, Session } from './session.js';
 
 const sessions = new Map();
@@ -110,7 +111,7 @@ app.post(
   api((session, req) => {
     required(req.body, ['to', 'body']);
 
-    return session.sendText(req.body.to, req.body.body);
+    return once(session.name, req.get('idempotency-key'), () => session.sendText(req.body.to, req.body.body));
   })
 );
 
@@ -119,7 +120,7 @@ app.post(
   api((session, req) => {
     required(req.body, ['to', 'media']);
 
-    return session.sendImage(req.body.to, req.body.media, req.body.caption);
+    return once(session.name, req.get('idempotency-key'), () => session.sendImage(req.body.to, req.body.media, req.body.caption));
   })
 );
 
@@ -128,7 +129,7 @@ app.post(
   api((session, req) => {
     required(req.body, ['to', 'body', 'canonical']);
 
-    return session.sendLinkPreview(req.body.to, req.body);
+    return once(session.name, req.get('idempotency-key'), () => session.sendLinkPreview(req.body.to, req.body));
   })
 );
 
